@@ -2,7 +2,7 @@
 // HTTP API, so an agentic harness can use the account through a base URL
 // instead of a CLI.
 //
-// The upstream endpoint streams plain text, not SSE, and knows nothing about
+// The upstream endpoint streams typed SSE events and knows nothing about
 // tools. Text passes through untouched. Tools are emulated: the schemas go into
 // a system message, the model answers with a fenced tool_call block, and that
 // block is converted into a real tool_calls field before the client sees it.
@@ -71,7 +71,11 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 		if m.Group != "" && m.Group != "chat" {
 			continue
 		}
-		out.Data = append(out.Data, model{ID: m.BotID, Object: "model", OwnedBy: m.Provider})
+		id := m.Slug
+		if id == "" {
+			id = m.BotID
+		}
+		out.Data = append(out.Data, model{ID: id, Object: "model", OwnedBy: m.Provider})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

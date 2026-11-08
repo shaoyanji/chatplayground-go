@@ -11,18 +11,19 @@ import (
 )
 
 // stubChatPlayground stands in for the web app: a public catalog and a chat
-// endpoint that streams raw text with the CHAT_ID marker the real one emits.
+// endpoint that streams the typed SSE events the real one emits.
 func stubChatPlayground(t *testing.T, reply func(w http.ResponseWriter)) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/models", func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, `[{"botId":"test-bot","modelName":"vendor/test","displayName":"Test","provider":"test","endpoint":"azure","group":"chat"}]`)
 	})
-	mux.HandleFunc("/api/chat/azure", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		reply(w)
@@ -35,6 +36,18 @@ func stubChatPlayground(t *testing.T, reply func(w http.ResponseWriter)) *httpte
 	// ~/.chatplayground/auth.json, which would make these tests machine-dependent.
 	t.Setenv("HOME", t.TempDir())
 	return srv
+}
+
+// writeSSE sends one reply as the typed events the real route emits.
+func writeSSE(w http.ResponseWriter, text string) {
+	body, _ := json.Marshal(map[string]string{"type": "text-delta", "delta": text})
+	io.WriteString(w, "data: "+string(body)+"\n\n")
+	io.WriteString(w, "data: [DONE]\n\n")
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func post(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
@@ -60,7 +73,9 @@ func TestModels(t *testing.T) {
 
 func TestChatNonStream(t *testing.T) {
 	stubChatPlayground(t, func(w http.ResponseWriter) {
-		io.WriteString(w, "CHAT_ID:abcdefghijklmnopqrst\nHello there.")
+		io.WriteString(w, "data: {\"type\":\"start\",\"messageMetadata\":{\"conversationId\":\"conv-1\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"text-delta\",\"delta\":\"Hello there.\"}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
 	})
 	rec := post(t, Handler(Config{}), `{"model":"test-bot","messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK {
@@ -90,9 +105,10 @@ func TestChatNonStream(t *testing.T) {
 
 func TestChatStream(t *testing.T) {
 	stubChatPlayground(t, func(w http.ResponseWriter) {
-		io.WriteString(w, "first ")
+		io.WriteString(w, "data: {\"type\":\"text-delta\",\"delta\":\"first \"}\n\n")
 		w.(http.Flusher).Flush()
-		io.WriteString(w, "second")
+		io.WriteString(w, "data: {\"type\":\"text-delta\",\"delta\":\"second\"}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
 	})
 	rec := post(t, Handler(Config{}), `{"model":"test-bot","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	body := rec.Body.String()
@@ -112,7 +128,7 @@ func toolRequest() string {
 }
 
 func TestToolsEmulated(t *testing.T) {
-	stubChatPlayground(t, func(w http.ResponseWriter) { io.WriteString(w, toolReply) })
+	stubChatPlayground(t, func(w http.ResponseWriter) { writeSSE(w, toolReply) })
 	rec := post(t, Handler(Config{ToolsEmulate: true}), toolRequest())
 	body := rec.Body.String()
 	if !strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"read_file"`) {
@@ -127,7 +143,7 @@ func TestToolsEmulated(t *testing.T) {
 }
 
 func TestToolsEmulatedStream(t *testing.T) {
-	stubChatPlayground(t, func(w http.ResponseWriter) { io.WriteString(w, toolReply) })
+	stubChatPlayground(t, func(w http.ResponseWriter) { writeSSE(w, toolReply) })
 	rec := post(t, Handler(Config{ToolsEmulate: true}), strings.Replace(toolRequest(), `"model":"test-bot"`, `"model":"test-bot","stream":true`, 1))
 	body := rec.Body.String()
 	if !strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, "[DONE]") {
@@ -136,7 +152,7 @@ func TestToolsEmulatedStream(t *testing.T) {
 }
 
 func TestToolsPassThroughWhenDisabled(t *testing.T) {
-	stubChatPlayground(t, func(w http.ResponseWriter) { io.WriteString(w, toolReply) })
+	stubChatPlayground(t, func(w http.ResponseWriter) { writeSSE(w, toolReply) })
 	rec := post(t, Handler(Config{}), toolRequest())
 	if !strings.Contains(rec.Body.String(), "```tool_call") {
 		t.Fatalf("expected the raw reply untouched: %s", rec.Body.String())

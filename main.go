@@ -18,7 +18,7 @@ import (
 	"github.com/shaoyanji/chatplayground-go/pkg/tui"
 )
 
-const Version = "1.2.2"
+const Version = "1.2.3"
 
 // stdoutIsTTY decides whether the decorations are for a human. A pipe gets the
 // answer and nothing else: `cpg chat ... | jev-decide classify --text-file -`
@@ -109,6 +109,15 @@ func readPipedStdin() string {
 		return ""
 	}
 	return strings.TrimSpace(string(bytes))
+}
+
+// modelID prefers the catalog's slug, which is what the web app and the
+// generation endpoint accept; older catalogs only carried a botId.
+func modelID(m api.ModelInfo) string {
+	if m.Slug != "" {
+		return m.Slug
+	}
+	return m.BotID
 }
 
 func main() {
@@ -289,37 +298,25 @@ func main() {
 			return
 		}
 
+		plan, _ := usage["plan"].(map[string]any)
 		ent, _ := usage["entitlement"].(map[string]any)
 		counts, _ := usage["usage"].(map[string]any)
-		limits, _ := ent["limits"].(map[string]any)
-		rates, _ := ent["rateLimits"].(map[string]any)
+		images, _ := counts["images"].(map[string]any)
+		queries, _ := counts["dailyQueries"].(map[string]any)
 
 		num := func(m map[string]any, k string) string {
-			if f, ok := m[k].(float64); ok {
-				return fmt.Sprintf("%.0f", f)
+			switch v := m[k].(type) {
+			case float64:
+				return fmt.Sprintf("%.0f", v)
+			case string:
+				return v
 			}
 			return "-"
 		}
-		window := func(v any) string {
-			rows, _ := v.([]any)
-			parts := make([]string, 0, len(rows))
-			for _, row := range rows {
-				if pair, ok := row.([]any); ok && len(pair) == 2 {
-					parts = append(parts, fmt.Sprintf("%v/%v", pair[0], pair[1]))
-				}
-			}
-			return strings.Join(parts, ", ")
-		}
-
-		fmt.Printf("Plan     %v / %v  (%v, %v)\n", ent["key"], ent["fullName"], ent["name"], ent["quotaModel"])
-		fmt.Printf("Images   %s used of %s limit  ·  rate %s\n",
-			num(counts, "imageGenerationsCount"), num(limits, "imageGenerations"), window(rates["image"]))
-		fmt.Printf("Prompts  %s today  ·  rate %s\n",
-			num(counts, "dailyQueriesCount"), window(rates["prompt"]))
-		fmt.Printf("Streams  %v concurrent\n", rates["concurrentStreams"])
-		if end, ok := counts["periodEnd"].(string); ok {
-			fmt.Printf("Period   ends %s\n", end)
-		}
+		fmt.Printf("Plan     %v (%v, %v)\n", plan["key"], plan["displayName"], plan["quotaModel"])
+		fmt.Printf("Images   %s used of %s today  ·  resets %v\n", num(images, "used"), num(images, "limit"), images["periodEnd"])
+		fmt.Printf("Prompts  %s used of %s today  ·  resets %v\n", num(queries, "used"), num(queries, "limit"), queries["periodEnd"])
+		fmt.Printf("Compare  %v slots\n", ent["compareSlots"])
 		return
 	}
 
@@ -338,12 +335,15 @@ func main() {
 			out := make([]map[string]any, 0, len(models))
 			for _, m := range models {
 				out = append(out, map[string]any{
-					"id":            m.BotID,
+					"id":            modelID(m),
+					"slug":          m.Slug,
+					"image_gen":     m.Capabilities.ImageGen,
+					"image_sizes":   m.ImageSizes,
 					"display_name":  m.DisplayName,
 					"provider":      m.Provider,
 					"group":         m.Group,
 					"endpoint":      m.Endpoint,
-					"vision":        m.SupportImage,
+					"vision":        m.SupportImage || m.Capabilities.Vision,
 					"active":        m.Active,
 					"premium_only":  m.PremiumOnly,
 					"lifetime_only": m.LifetimeOnly,
@@ -358,7 +358,7 @@ func main() {
 		fmt.Printf("\033[1mAvailable models on ChatPlayground (%d total):\033[0m\n\n", len(models))
 		for _, m := range models {
 			vision := ""
-			if m.SupportImage {
+			if m.SupportImage || m.Capabilities.Vision {
 				vision = " \033[36m[Vision]\033[0m"
 			}
 			imgGen := ""
@@ -372,7 +372,7 @@ func main() {
 			if m.PremiumOnly {
 				mark += " \033[31m[premium: 403]\033[0m"
 			}
-			fmt.Printf("  \033[33m%-28s\033[0m %-30s [%s]%s%s%s\n", m.BotID, m.DisplayName, m.Provider, vision, imgGen, mark)
+			fmt.Printf("  \033[33m%-28s\033[0m %-30s [%s]%s%s%s\n", modelID(m), m.DisplayName, m.Provider, vision, imgGen, mark)
 		}
 		fmt.Println("\nChat:  chatplayground-go -m <botId> \"prompt\"")
 		fmt.Println("Image: chatplayground-go image \"prompt\"")

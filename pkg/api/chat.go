@@ -1,25 +1,25 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/shaoyanji/chatplayground-go/pkg/auth"
 )
 
-// DefaultBaseURL is the web app that serves both the model catalog and the
-// chat endpoints. Overridable for tests and for relays.
-const DefaultBaseURL = "https://app.chatplayground.ai"
+// DefaultBaseURL is the web app that serves the model catalog, the chat route
+// and the file endpoint. Overridable for tests and for relays.
+const DefaultBaseURL = "https://web.chatplayground.ai"
 
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
@@ -29,14 +29,6 @@ func BaseURL() string {
 		return v
 	}
 	return DefaultBaseURL
-}
-
-// Target is what one chat request needs: the bot id the web app routes on, the
-// vendor-qualified model name it records, and the chat endpoint for that vendor.
-type Target struct {
-	BotID    string
-	Model    string
-	Endpoint string
 }
 
 var (
@@ -83,145 +75,66 @@ func cachedCatalog(ctx context.Context) []ModelInfo {
 	return catalog
 }
 
-// ResolveTarget maps an OpenAI-style model id onto a chat endpoint. Exact ids
-// from the catalog win, then a substring match, then the fast default.
-func ResolveTarget(ctx context.Context, model string) Target {
+// ResolveSlug maps an OpenAI-style model id onto the slug the web app routes
+// on. The catalog is authoritative: ids are retired without notice, and the
+// chat route only accepts the slug it lists.
+func ResolveSlug(ctx context.Context, model string) string {
 	want := strings.ToLower(strings.TrimSpace(model))
 	models := cachedCatalog(ctx)
-
 	for _, m := range models {
-		if strings.ToLower(m.BotID) == want || strings.ToLower(m.ModelName) == want {
-			return targetFor(m)
+		if strings.ToLower(m.Slug) == want || strings.ToLower(m.BotID) == want || strings.ToLower(m.ModelName) == want {
+			return m.Slug
 		}
 	}
 	if want != "" {
 		for _, m := range models {
-			if strings.Contains(strings.ToLower(m.BotID), want) || strings.Contains(strings.ToLower(m.ModelName), want) {
-				return targetFor(m)
+			if strings.Contains(strings.ToLower(m.Slug), want) {
+				return m.Slug
 			}
 		}
+		return model
 	}
-
-	// Catalog unreachable or id unknown: keep the vendor routing the CLI used.
-	botID, vendor, formatted := "gemini-3.8-flash-l", "azure", "google/gemini-3.8-flash"
-	switch {
-	case strings.Contains(want, "glm"), strings.Contains(want, "kimi"), strings.Contains(want, "deepseek"),
-		strings.Contains(want, "qwen"), strings.Contains(want, "grok"), strings.Contains(want, "llama"),
-		strings.Contains(want, "sonar"), strings.Contains(want, "command"):
-		botID, vendor, formatted = want, "lmsys", want
-	case strings.Contains(want, "claude"):
-		botID, vendor, formatted = "claude-haiku-5-5", "azure", "anthropic/claude-haiku-5-5"
-	case strings.Contains(want, "gpt"):
-		botID, vendor, formatted = "gpt-6-luna", "azure", "openai/gpt-6-luna"
-	case want != "":
-		botID, vendor, formatted = want, "azure", want
-	}
-	return Target{BotID: botID, Model: formatted, Endpoint: BaseURL() + "/api/chat/" + vendor}
+	return "gemini-3.8-flash-l"
 }
 
-func targetFor(m ModelInfo) Target {
-	vendor := m.Endpoint
-	if vendor == "" {
-		vendor = "azure"
+// newSubmissionID is the idempotency key the route requires: a v4 UUID, one per
+// message, so a retried request is not charged twice.
+func newSubmissionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
-	model := m.ModelName
-	if model == "" {
-		model = m.BotID
-	}
-	return Target{BotID: m.BotID, Model: model, Endpoint: BaseURL() + "/api/chat/" + vendor}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-var (
-	chatIDExtract = regexp.MustCompile(`CHAT_ID:([a-zA-Z0-9_-]{15,50})`)
-	chatIDStrip   = regexp.MustCompile(`CHAT_ID:[a-zA-Z0-9_-]*\n?`)
-)
-
-// Chat sends a full conversation and streams the reply text back. Unlike
-// StreamQuery it does not own the history: the caller passes the messages it
-// wants sent, so an OpenAI-compatible client keeps its own transcript.
-func Chat(ctx context.Context, c *Client, model string, messages []Message, onChunk func(string)) (string, error) {
-	token := c.Token
-	if token == "" {
-		var err error
-		if token, err = auth.GetValidToken(); err != nil {
-			return "", err
-		}
+// chatBody is the whole request the route accepts: a slug, a submission id, the
+// new message text, and the conversation to continue. Unknown keys are rejected,
+// so nothing else belongs here.
+func chatBody(slug, text, conversationID string) []byte {
+	payload := map[string]any{
+		"modelSlug":    slug,
+		"submissionId": newSubmissionID(),
+		"message":      map[string]string{"text": text},
 	}
-
-	target := ResolveTarget(ctx, model)
-	payload := map[string]interface{}{
-		"messages":       messages,
-		"model":          target.Model,
-		"botId":          target.BotID,
-		"chatId":         c.ChatID,
-		"isRegenerate":   false,
-		"promptTemplate": nil,
-		"fileUrl":        nil,
-		"submissionId":   nil,
-		"noSave":         true,
+	if conversationID != "" {
+		payload["conversationId"] = conversationID
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-
-	resp, err := c.post(ctx, target.Endpoint, body, token)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		if fresh, rerr := refreshToken(c, token); rerr == nil && fresh != "" {
-			c.Token = fresh
-			if resp, err = c.post(ctx, target.Endpoint, body, fresh); err != nil {
-				return "", err
-			}
-		} else {
-			return "", fmt.Errorf("authentication expired (401); run 'chatplayground-go login'")
-		}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("chatplayground error %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-
-	var text strings.Builder
-	reader := newChunkReader(resp.Body)
-	for {
-		chunk, err := reader.next()
-		if chunk != "" {
-			if m := chatIDExtract.FindStringSubmatch(chunk); len(m) > 1 {
-				c.ChatID = m[1]
-			}
-			chunk = chatIDStrip.ReplaceAllString(chunk, "")
-			if chunk != "" {
-				text.WriteString(chunk)
-				if onChunk != nil {
-					onChunk(chunk)
-				}
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return text.String(), err
-		}
-	}
-	return text.String(), nil
+	body, _ := json.Marshal(payload)
+	return body
 }
 
-func (c *Client) post(ctx context.Context, url string, body []byte, token string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+func (c *Client) postChat(ctx context.Context, body []byte, token string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL()+"/api/chat", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Cookie", "__session="+token)
-	req.Header.Set("Origin", "https://web.chatplayground.ai")
-	req.Header.Set("Referer", "https://web.chatplayground.ai/")
+	req.Header.Set("Origin", BaseURL())
+	req.Header.Set("Referer", BaseURL()+"/")
 	req.Header.Set("User-Agent", userAgent)
 	return c.HTTPClient.Do(req)
 }
@@ -238,39 +151,99 @@ func refreshToken(c *Client, current string) (string, error) {
 	return auth.RefreshClerkTokenREST(data)
 }
 
-type chunkReader struct {
-	r    io.Reader
-	buf  []byte
-	tail string
-}
+// streamChat sends one message and reads the reply back. The route answers an
+// SSE stream of typed events; the text is the `delta` of each `text-delta`, and
+// the conversation to continue is on the `start` event's metadata.
+func streamChat(ctx context.Context, c *Client, slug, conversationID, text string, onChunk func(string)) (string, string, error) {
+	token := c.Token
+	if token == "" {
+		t, err := auth.GetValidToken()
+		if err != nil {
+			return "", conversationID, err
+		}
+		token = t
+	}
 
-func newChunkReader(r io.Reader) *chunkReader { return &chunkReader{r: r, buf: make([]byte, 4096)} }
+	body := chatBody(slug, text, conversationID)
+	resp, err := c.postChat(ctx, body, token)
+	if err != nil {
+		return "", conversationID, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		fresh, rerr := refreshToken(c, token)
+		if rerr != nil || fresh == "" {
+			return "", conversationID, fmt.Errorf("authentication expired (401); run 'cpg refresh'")
+		}
+		c.Token = fresh
+		if resp, err = c.postChat(ctx, body, fresh); err != nil {
+			return "", conversationID, err
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", conversationID, fmt.Errorf("chatplayground error %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
 
-// next returns one chunk of text. A read can split a multi-byte rune, so an
-// incomplete trailing rune is held back and prepended to the next read instead
-// of being emitted as U+FFFD into an agent's transcript.
-func (cr *chunkReader) next() (string, error) {
-	n, err := cr.r.Read(cr.buf)
-	if n > 0 {
-		chunk := cr.tail + string(cr.buf[:n])
-		cr.tail = ""
-		if !utf8.ValidString(chunk) {
-			for i := len(chunk) - 1; i >= 0 && i >= len(chunk)-utf8.UTFMax; i-- {
-				if utf8.RuneStart(chunk[i]) {
-					if !utf8.FullRuneInString(chunk[i:]) {
-						cr.tail = chunk[i:]
-						chunk = chunk[:i]
-					}
-					break
+	var reply strings.Builder
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			break
+		}
+		var event struct {
+			Type      string `json:"type"`
+			Delta     string `json:"delta"`
+			ErrorText string `json:"errorText"`
+			Metadata  struct {
+				ConversationID string `json:"conversationId"`
+			} `json:"messageMetadata"`
+		}
+		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			continue
+		}
+		switch event.Type {
+		case "start":
+			if event.Metadata.ConversationID != "" {
+				conversationID = event.Metadata.ConversationID
+			}
+		case "text-delta":
+			if event.Delta != "" {
+				reply.WriteString(event.Delta)
+				if onChunk != nil {
+					onChunk(event.Delta)
 				}
 			}
+		case "error":
+			if event.ErrorText != "" {
+				return reply.String(), conversationID, fmt.Errorf("chatplayground: %s", event.ErrorText)
+			}
 		}
-		if err == io.EOF && cr.tail != "" {
-			// End of stream: nothing will complete the rune, so send it as-is.
-			chunk += cr.tail
-			cr.tail = ""
-		}
-		return chunk, err
 	}
-	return cr.tail, err
+	if err := sc.Err(); err != nil {
+		return reply.String(), conversationID, err
+	}
+	return reply.String(), conversationID, nil
+}
+
+// Chat sends a conversation and streams the reply text back. The thread lives
+// server side under a conversation id, so only the new text is sent: the route
+// takes one message, not a transcript.
+func Chat(ctx context.Context, c *Client, model string, messages []Message, onChunk func(string)) (string, error) {
+	parts := make([]string, 0, len(messages))
+	for _, m := range messages {
+		if s, ok := m.Content.(string); ok && s != "" {
+			parts = append(parts, s)
+		}
+	}
+	text, conversationID, err := streamChat(ctx, c, ResolveSlug(ctx, model), c.ChatID, strings.Join(parts, "\n\n"), onChunk)
+	c.ChatID = conversationID
+	return text, err
 }
