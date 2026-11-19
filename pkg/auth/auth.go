@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -131,6 +132,11 @@ var refreshMutex sync.Mutex
 
 // RefreshViaBackgroundHelper uses the local stealth runner to renew the token using browser cookies
 func RefreshViaBackgroundHelper() (string, error) {
+	if runtime.GOOS != "windows" {
+		// The helper drives a Node stealth runner rooted at
+		// C:/Users/root/.chatplayground — it cannot exist off Windows.
+		return "", fmt.Errorf("background helper is Windows-only")
+	}
 	refreshMutex.Lock()
 	defer refreshMutex.Unlock()
 

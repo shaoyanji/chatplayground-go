@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -171,9 +172,26 @@ func main() {
 			}
 			return
 		}
-		// Interactive stealth login
+		// Interactive stealth login: the browser runner is a separate program,
+		// not this binary — re-invoking ourselves with "login" would recurse
+		// forever. Look it up on PATH and refuse the self-hit.
 		fmt.Println("\033[1;36mLaunching browser login via stealth runner...\033[0m")
-		cmd := exec.Command("chatplayground", "login")
+		runner, err := exec.LookPath("chatplayground")
+		if err == nil {
+			if self, selfErr := os.Executable(); selfErr == nil {
+				if same, _ := filepath.EvalSymlinks(runner); same != "" {
+					if selfResolved, _ := filepath.EvalSymlinks(self); same == selfResolved {
+						err = fmt.Errorf("the only 'chatplayground' on PATH is this binary")
+					}
+				}
+			}
+		}
+		if err != nil {
+			fmt.Println("\033[1;31mNo stealth login runner found (looked for 'chatplayground' on PATH).\033[0m")
+			fmt.Println("Save a session token directly instead:  cpg login <token>")
+			os.Exit(1)
+		}
+		cmd := exec.Command(runner, "login")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Stdin = os.Stdin
@@ -254,11 +272,16 @@ func main() {
 		}
 		newToken, err := auth.RefreshClerkTokenREST(authData)
 		if err != nil {
-			// The background helper needs a Windows browser install; it is a
-			// last resort, not the second try on this fleet.
-			newToken, err = auth.RefreshViaBackgroundHelper()
-			if err != nil {
-				fail(err)
+			// One retry: Clerk FAPI flakes often enough that a second REST
+			// attempt is worth more than the Windows-only helper on Linux.
+			newToken, err = auth.RefreshClerkTokenREST(authData)
+		}
+		if err != nil {
+			// The background helper needs a Windows browser install; on other
+			// platforms it refuses early and we surface the REST error.
+			restErr := err
+			if newToken, err = auth.RefreshViaBackgroundHelper(); err != nil {
+				fail(restErr)
 			}
 		}
 		if *asJSON {

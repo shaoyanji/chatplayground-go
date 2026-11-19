@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shaoyanji/chatplayground-go/pkg/api"
@@ -255,6 +256,35 @@ type completionResponse struct {
 	Usage   usage    `json:"usage"`
 }
 
+// chatClients keeps one upstream client per conversation key so follow-up
+// requests continue the same server-side thread instead of each starting a
+// fresh one. The key is the caller's OpenAI-Conversation-Id (or
+// X-Conversation-Id) header; absent a header, the completion id becomes the
+// key and is echoed back so the client can opt in on the next request.
+var chatClients = struct {
+	sync.Mutex
+	m map[string]*api.Client
+}{m: map[string]*api.Client{}}
+
+const maxChatClients = 256
+
+func clientFor(key string) *api.Client {
+	chatClients.Lock()
+	defer chatClients.Unlock()
+	if c, ok := chatClients.m[key]; ok {
+		return c
+	}
+	if len(chatClients.m) >= maxChatClients {
+		for k := range chatClients.m {
+			delete(chatClients.m, k)
+			break
+		}
+	}
+	c := api.NewClient()
+	chatClients.m[key] = c
+	return c
+}
+
 func handleChat(cfg Config, w http.ResponseWriter, r *http.Request) {
 	var req completionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -271,14 +301,32 @@ func handleChat(cfg Config, w http.ResponseWriter, r *http.Request) {
 	id := "chatcmpl-" + randomID()
 	created := time.Now().Unix()
 
+	convKey := r.Header.Get("OpenAI-Conversation-Id")
+	if convKey == "" {
+		convKey = r.Header.Get("X-Conversation-Id")
+	}
+	if convKey == "" {
+		convKey = id
+	}
+	client := clientFor(convKey)
+	w.Header().Set("X-Conversation-Id", convKey)
+	if client.ChatID != "" && len(req.Messages) > 1 {
+		// The thread lives server side and rejects transcripts ("send only
+		// the new prompt"), so a resumed conversation gets just the new turn.
+		tail := req
+		tail.Messages = req.Messages[len(req.Messages)-1:]
+		tail.Tools = nil // schemas already seeded the thread's first turn
+		upstream = toUpstream(tail, emulate)
+	}
+
 	// Tool replies are parsed, not streamed: a tool_call must be complete before
 	// it can be emitted, and a partial block would be read as prose by the client.
 	if req.Stream && !emulate {
-		streamChat(w, r, req.Model, id, created, upstream)
+		streamChat(w, r, client, req.Model, id, created, upstream)
 		return
 	}
 
-	text, err := api.Chat(r.Context(), api.NewClient(), req.Model, upstream, nil)
+	text, err := api.Chat(r.Context(), client, req.Model, upstream, nil)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -317,7 +365,7 @@ func handleChat(cfg Config, w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func streamChat(w http.ResponseWriter, r *http.Request, model, id string, created int64, upstream []api.Message) {
+func streamChat(w http.ResponseWriter, r *http.Request, client *api.Client, model, id string, created int64, upstream []api.Message) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
@@ -330,7 +378,7 @@ func streamChat(w http.ResponseWriter, r *http.Request, model, id string, create
 
 	var collected strings.Builder
 	flushed := 0
-	text, err := api.Chat(r.Context(), api.NewClient(), model, upstream, func(chunk string) {
+	text, err := api.Chat(r.Context(), client, model, upstream, func(chunk string) {
 		collected.WriteString(chunk)
 		sendDelta(w, id, created, model, chunk)
 		flushed++
